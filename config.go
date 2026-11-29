@@ -58,10 +58,14 @@ type Config struct {
 	CampAction string
 	CampTime   time.Duration
 
-	// Escalating ban durations per repeat offense (0 = permanent), and how
-	// long earlier bans count as previous offenses.
+	// Escalating automatic ban durations (0 = permanent). Each automatic
+	// ban moves the IP one step up; every BanDecay of quiet time after a
+	// ban ended moves it one step back down.
 	BanDurations []time.Duration
-	BanMemory    time.Duration
+	BanDecay     time.Duration
+
+	// Warnings collected while parsing (deprecated settings).
+	Warnings []string
 }
 
 func defaultConfig() *Config {
@@ -84,7 +88,7 @@ func defaultConfig() *Config {
 		CampAction:          actFlag,
 		CampTime:            2 * time.Hour,
 		BanDurations:        []time.Duration{time.Hour, 24 * time.Hour, 7 * 24 * time.Hour},
-		BanMemory:           30 * 24 * time.Hour,
+		BanDecay:            24 * time.Hour,
 	}
 }
 
@@ -203,8 +207,14 @@ func (c *Config) set(k, v string) error {
 		if len(c.BanDurations) == 0 {
 			return fmt.Errorf("ban_durations: at least one value needed")
 		}
+	case "ban_decay":
+		c.BanDecay, err = parseDur(v)
+		if err == nil && c.BanDecay <= 0 {
+			err = fmt.Errorf("must be greater than 0")
+		}
 	case "ban_memory":
-		c.BanMemory, err = parseDur(v)
+		// Replaced by ban_decay in v1.2; accepted so old configs still load.
+		c.Warnings = append(c.Warnings, "ban_memory is no longer used and is ignored (see ban_decay)")
 	default:
 		return fmt.Errorf("unknown setting %q", k)
 	}
