@@ -257,11 +257,12 @@ func (a *adminAuth) register(mux *http.ServeMux) {
 			return
 		}
 		var req struct {
-			IP     string  `json:"ip"`
-			Hours  float64 `json:"hours"` // 0 = permanent
-			Reason string  `json:"reason"`
+			IP      string  `json:"ip"`
+			Hours   float64 `json:"hours"`   // 0 = permanent
+			Minutes float64 `json:"minutes"` // used instead of hours when > 0
+			Reason  string  `json:"reason"`
 		}
-		if err := readJSON(r, &req); err != nil || req.Hours < 0 {
+		if err := readJSON(r, &req); err != nil || req.Hours < 0 || req.Minutes < 0 {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
@@ -269,7 +270,11 @@ func (a *adminAuth) register(mux *http.ServeMux) {
 		if len(reason) > 200 {
 			reason = reason[:200]
 		}
-		err := g.Ban(strings.TrimSpace(req.IP), time.Duration(req.Hours*float64(time.Hour)), reason)
+		d := time.Duration(req.Hours * float64(time.Hour))
+		if req.Minutes > 0 {
+			d = time.Duration(req.Minutes * float64(time.Minute))
+		}
+		err := g.Ban(strings.TrimSpace(req.IP), d, reason)
 		adminResult(w, err)
 	}))
 
