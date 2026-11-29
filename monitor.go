@@ -50,7 +50,9 @@ CREATE TABLE IF NOT EXISTS bans (
   lifted  REAL,                         -- set when unbanned or replaced
   reason  TEXT,
   rule    TEXT,                         -- reconnect, client, quota, camp, manual
-  auto    INTEGER NOT NULL DEFAULT 0
+  auto    INTEGER NOT NULL DEFAULT 0,
+  level   INTEGER,                      -- step in ban_durations (automatic bans)
+  forgiven INTEGER NOT NULL DEFAULT 0   -- 1 = unbanned, no longer counts in the series
 );
 CREATE INDEX IF NOT EXISTS idx_bans_ip ON bans(ip);
 CREATE TABLE IF NOT EXISTS events (
@@ -67,6 +69,8 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 // migrations add columns introduced after the first release.
 var migrations = []struct{ table, column, ddl string }{
 	{"sessions", "client", "ALTER TABLE sessions ADD COLUMN client TEXT"},
+	{"bans", "level", "ALTER TABLE bans ADD COLUMN level INTEGER"},
+	{"bans", "forgiven", "ALTER TABLE bans ADD COLUMN forgiven INTEGER NOT NULL DEFAULT 0"},
 }
 
 type Status struct {
