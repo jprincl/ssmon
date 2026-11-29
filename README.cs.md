@@ -409,8 +409,8 @@ Správa (vyžaduje cookie relace, POST navíc hlavičku `X-SSMon-Admin: 1`):
 | `POST /api/login` `{"password": "…"}` / `POST /api/logout` | přihlášení / odhlášení |
 | `GET /api/admin/bans` | aktivní a ukončené bany |
 | `GET /api/admin/events?limit=100` | události ochrany |
-| `POST /api/admin/ban` `{"ip": "…", "hours": 24, "reason": "…"}` | ruční ban (`hours: 0` = trvale) |
-| `POST /api/admin/unban` `{"ip": "…"}` | zrušení banu |
+| `POST /api/admin/ban` `{"ip": "…", "minutes": 10, "reason": "…"}` | ruční ban; funguje i `hours`, obojí 0 = trvale |
+| `POST /api/admin/unban` `{"ip": "…"}` | zrušení banu a smazání řady té IP |
 
 ---
 
@@ -432,11 +432,26 @@ vynucuje **vlastní tabulka ssmonu v nftables**.
 > ale ten se do sekundy připojil znovu a 15sekundové reporty mezeru nezachytily. Právě to chytá
 > pravidlo rychlého reconnectu.
 
-**Automatické bany se stupňují** podle počtu banů stejné IP během `ban_memory`, a to podle řady
-v `ban_durations`. Řada je společná pro všechna pravidla a jako předchozí prohřešek se počítá i ruční
-ban. Například `ban_durations = 10m, 1h, 2h, 6h, 24h, 7d` znamená 10 minut za první prohřešek
-a od šestého dál 7 dní. IP z `whitelist_ips` se automaticky nebanují nikdy (událost se zapíše jako
-„whitelist“). S `dry_run = true` se nebanuje nic, události jen ukazují, co *by* se stalo.
+**Automatické bany se stupňují** podle řady `ban_durations` (jedna řada pro všechna pravidla)
+a dobré chování se postupně odpouští:
+- každý automatický ban posune IP v řadě **o krok výš**,
+- každý `ban_decay` (výchozí `1d`) klidu **po skončení banu** ji posune **o krok zpět**,
+- doba, kdy ban běží, se do klidu nepočítá.
+
+S `ban_durations = 10m, 1h, 2h, 6h, 24h, 7d` a `ban_decay = 1d`:
+
+| situace | výsledek |
+|---|---|
+| jeden ban 10m, pak klid | den po skončení banu je IP čistá |
+| další prohřešek 20 min po skončení banu 10m | 1h (stupeň 2) |
+| bot, který porušuje pravidla několikrát denně | stoupá 10m → 1h → 2h → … → 7d |
+| ban 7d a pak 2 dny klidu | klesne na stupeň 4, další ban je 24h (stupeň 5) |
+| po posledním stupni | každý další ban je znovu poslední stupeň |
+
+**Ruční bany jsou mimo řadu:** IP v řadě neposouvají a řada je neovlivňuje.
+**Odbanování řadu smaže:** příští automatický ban té IP začne znovu od prvního stupně.
+IP z `whitelist_ips` se automaticky nebanují nikdy (událost se zapíše jako „whitelist“).
+S `dry_run = true` se nebanuje nic, události jen ukazují, co *by* se stalo.
 
 **Jak ban funguje:** tabulka `table inet ssmon` obsahuje sadu `banned` (každá položka má vlastní
 timeout) a pravidlo v `prerouting` s prioritou `raw` (-300), tedy ještě před conntrackem a DNAT:
@@ -465,8 +480,8 @@ překlep se ukáže hned při startu.
 | `unknown_client_action` | `ban` | neznámé jméno klienta nebo chybějící HELLO |
 | `quota_action` / `_time` / `_window` | `flag` / `90m` / `3h` | doba připojení jedné IP v klouzavém okně |
 | `camp_action` / `_time` | `flag` / `2h` | příliš dlouho stejné MHz |
-| `ban_durations` | `1h, 24h, 7d` | délka automatického banu podle pořadí prohřešku; `permanent` = nevyprší |
-| `ban_memory` | `30d` | jak dlouho se dřívější bany počítají jako předchozí prohřešky |
+| `ban_durations` | `1h, 24h, 7d` | délka automatického banu pro jednotlivé stupně řady; `permanent` = nevyprší |
+| `ban_decay` | `1d` | doba klidu po skončení banu, která IP posune o krok zpět |
 
 ### Nastavení
 
@@ -502,8 +517,12 @@ Mírnější nastavení, například automaticky banovat jen rychlý reconnect a
 dry_run = false
 unknown_client_action = flag
 ban_durations = 10m, 1h, 2h, 6h, 24h, 7d
-ban_memory = 7d
+ban_decay = 1d
 ```
+
+> **Přechod z v1.1:** `ban_memory` nahradil `ban_decay`. Starý řádek `ban_memory` se ignoruje
+> s varováním v logu, takže ho smaž nebo nahraď řádkem `ban_decay`. Bany zaznamenané před
+> aktualizací dostanou stupeň odvozený z jejich délky.
 
 ### Správa v dashboardu
 
@@ -513,13 +532,14 @@ Když je nastavený `admin_password_hash`, objeví se v hlavičce tlačítko **�
   pole pro ban libovolné IP. Pod tím jsou tři taby přes celou šířku s počty (prohlížeč si pamatuje
   naposledy otevřený):
   - **Aktivní bany** s tlačítkem **Odbanovat**. U každého je délka, stupeň v řadě `ban_durations`
-    (např. `stupeň 2/6`) a délka příštího automatického banu té IP.
+    (např. `stupeň 2/6`, u ručních banů „ruční, mimo řadu“) a délka příštího automatického banu té IP.
   - **Poslední události**: posledních 60 (ban, označeno, dry-run, whitelist, odban).
-  - **Ukončené bany**: posledních 30 vypršelých nebo zrušených banů.
+  - **Ukončené bany**: posledních 30 vypršelých nebo zrušených banů; odbanované mají poznámku
+    „řada smazána“.
 
-**Ruční ban** trvá přesně tak dlouho, jak vybereš v dialogu: 1 hodina, 24 hodin (předvolené),
-7 dní, 30 dní nebo trvale (do odbanování). Řadu `ban_durations` nepoužívá, ale pro pozdější
-automatické bany se počítá jako předchozí prohřešek.
+**Ruční ban** trvá přesně tak dlouho, jak vybereš v dialogu: 10 minut (funguje jako kick),
+1 hodina, 24 hodin (předvolené), 7 dní, 30 dní nebo trvale (do odbanování). Do banovací řady se
+nepočítá. **Odbanovat** ban zruší a zároveň smaže řadu té IP.
 
 Přihlášení drží cookie relace (HttpOnly, SameSite=Strict, 12 h; restart služby tě odhlásí). Po
 5 neúspěšných pokusech z jedné IP během 15 minut se další přihlášení na chvíli odmítají. Každá akce
@@ -549,7 +569,7 @@ Adresář je přístupný jen rootovi.
 | `sessions` | jedna řádka za relaci: `ip`, `start`, `last_seen` (unix čas), `reports`, `open`, `cc`, `country`, `city`, `lat`, `lon`, `asn`, `org`, `client` |
 | `tunings` | změny kmitočtu v relaci: `session_id`, `ts`, `freq` (Hz, přesná hodnota z reportu) |
 | `kv` | poslední report (`status`) a čas posledního startu |
-| `bans` | bany: `ip`, `created`, `expires` (NULL = trvale), `lifted` (odbanováno nebo nahrazeno), `reason`, `rule`, `auto` |
+| `bans` | bany: `ip`, `created`, `expires` (NULL = trvale), `lifted` (odbanováno nebo nahrazeno), `reason`, `rule`, `auto`, `level` (stupeň automatického banu), `forgiven` (1 = řada smazána odbanováním) |
 | `events` | události ochrany: `ts`, `ip`, `rule`, `action` (ban, flag, dry-run, whitelisted, unban), `detail` |
 
 Příklady dotazů (`sudo apt install sqlite3`):
