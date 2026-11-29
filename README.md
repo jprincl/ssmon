@@ -301,7 +301,7 @@ RestartSec=5
 | `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes` | no access to /home, private /tmp, no devices |
 | `ProtectKernelTunables/Modules`, `ProtectControlGroups` | no changes to the kernel or cgroups |
 | `RestrictAddressFamilies=AF_PACKET AF_NETLINK AF_INET AF_INET6 AF_UNIX` | allowed socket types: capture (`AF_PACKET`), interface lookup (`AF_NETLINK`), web and DNS |
-| `MemoryMax=200M` | safety net against memory leaks. The DB-IP City database alone takes over 100 MB in memory, and a GeoIP `reload` briefly holds two copies, so `MemoryMax=400M` is the safer value. |
+| `MemoryMax=200M` | safety net against memory leaks. ssmon itself needs a few tens of MB: the GeoIP databases are memory-mapped, so only the parts that lookups touch are loaded, and the kernel can drop them again under memory pressure. |
 
 After any change to the file: `sudo systemctl daemon-reload && sudo systemctl restart ssmon`.
 
