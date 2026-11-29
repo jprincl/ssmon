@@ -295,7 +295,7 @@ RestartSec=5
 | `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes` | bez přístupu k /home, vlastní /tmp, žádná zařízení |
 | `ProtectKernelTunables/Modules`, `ProtectControlGroups` | bez zásahů do jádra a cgroups |
 | `RestrictAddressFamilies=AF_PACKET AF_NETLINK AF_INET AF_INET6 AF_UNIX` | povolené typy socketů: zachytávání (`AF_PACKET`), zjištění rozhraní (`AF_NETLINK`), web a DNS |
-| `MemoryMax=200M` | pojistka proti úniku paměti. Samotná databáze DB-IP City zabere v paměti přes 100 MB a při `reload` GeoIP se na chvíli drží dvě kopie, proto je bezpečnější `MemoryMax=400M`. |
+| `MemoryMax=200M` | pojistka proti úniku paměti. Samotný ssmon potřebuje jen desítky MB: databáze GeoIP se mapují do paměti, takže se načtou jen části, které dotazy použijí, a jádro je při nedostatku paměti může zase uvolnit. |
 
 Po každé úpravě souboru: `sudo systemctl daemon-reload && sudo systemctl restart ssmon`.
 
