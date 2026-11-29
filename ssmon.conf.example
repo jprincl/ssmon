@@ -57,3 +57,8 @@ camp_time = 2h
 # dashboard stay outside the series, and unbanning resets it.
 ban_durations = 1h, 24h, 7d
 ban_decay = 1d
+
+# On a ban, also reset the IP's running connections at SpyServer (TCP RST on
+# the client's behalf), so the only client slot is freed at once instead of
+# after SpyServer's TCP timeout. Needs firewall = nft.
+kill_connections = true
