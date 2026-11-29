@@ -51,7 +51,9 @@ quota_window = 3h
 camp_action = flag
 camp_time = 2h
 
-# Escalating ban length per repeat offense (permanent = never expires),
-# counting bans of the same IP within ban_memory.
+# Escalating length of automatic bans (permanent = never expires). Every
+# automatic ban moves the IP one step up the list; every ban_decay of quiet
+# time after a ban ended moves it one step back down. Manual bans from the
+# dashboard stay outside the series, and unbanning resets it.
 ban_durations = 1h, 24h, 7d
-ban_memory = 30d
+ban_decay = 1d
