@@ -60,6 +60,9 @@ func main() {
 		log.Printf("config %s: guard enabled=%v dry_run=%v firewall=%s, admin login %v",
 			*configPath, cfg.GuardEnabled, cfg.DryRun, cfg.Firewall, cfg.AdminPasswordHash != "")
 	}
+	for _, w := range cfg.Warnings {
+		log.Printf("config: warning: %s", w)
+	}
 
 	geo := NewGeo(*cityDB, *asnDB)
 	mon, err := NewMonitor(*dbPath, geo, *interval, *gap, *anonDays)
@@ -140,6 +143,9 @@ func main() {
 			if c, err := LoadConfig(*configPath); err != nil {
 				log.Printf("config reload failed, keeping the old one: %v", err)
 			} else {
+				for _, w := range c.Warnings {
+					log.Printf("config: warning: %s", w)
+				}
 				if c.SpyPort != spyPort {
 					log.Printf("config: spyserver_port change needs a restart")
 				}
