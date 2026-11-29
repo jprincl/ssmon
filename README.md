@@ -417,8 +417,8 @@ Admin (session cookie required, POST also needs the `X-SSMon-Admin: 1` header):
 | `POST /api/login` `{"password": "…"}` / `POST /api/logout` | log in / out |
 | `GET /api/admin/bans` | active and ended bans |
 | `GET /api/admin/events?limit=100` | guard events |
-| `POST /api/admin/ban` `{"ip": "…", "hours": 24, "reason": "…"}` | manual ban (`hours: 0` = permanent) |
-| `POST /api/admin/unban` `{"ip": "…"}` | lift a ban |
+| `POST /api/admin/ban` `{"ip": "…", "minutes": 10, "reason": "…"}` | manual ban; `hours` works too, both 0 = permanent |
+| `POST /api/admin/unban` `{"ip": "…"}` | lift a ban and reset the IP's series |
 
 ---
 
@@ -440,12 +440,26 @@ SpyServer HELLO and acts on the rules in `ssmon.conf`. Each rule is `off`, `flag
 > but it reconnected within a second, and the 15 s directory reports never showed a gap. The
 > fast-reconnect rule catches exactly this.
 
-**Automatic bans escalate** per repeat offense of the same IP within `ban_memory`, using the list in
-`ban_durations` (all rules share one list, and manual bans count as previous offenses too). For
-example, `ban_durations = 10m, 1h, 2h, 6h, 24h, 7d` gives 10 minutes for the first offense and
-7 days from the sixth one on. `whitelist_ips` are never banned automatically (the event is
-recorded as "whitelist"). With `dry_run = true` nothing is banned: events only say what *would*
-have happened.
+**Automatic bans escalate** along `ban_durations` (one series shared by all rules), and good
+behaviour is forgiven step by step:
+- every automatic ban moves the IP **one step up** in the series,
+- every `ban_decay` (default `1d`) of quiet time **after a ban ended** moves it **one step back down**,
+- the time while a ban is running does not count as quiet time.
+
+With `ban_durations = 10m, 1h, 2h, 6h, 24h, 7d` and `ban_decay = 1d`:
+
+| situation | result |
+|---|---|
+| one 10m ban, then nothing | clean again a day after the ban ended |
+| another offense 20 min after a 10m ban ended | 1h (step 2) |
+| a bot offending several times a day | climbs 10m → 1h → 2h → … → 7d |
+| a 7d ban, then 2 quiet days | down to step 4; the next ban is 24h (step 5) |
+| after the last step | every further ban is the last step again |
+
+**Manual bans stay outside the series:** they neither move the IP up nor are they affected by it.
+**Unbanning resets the series:** the IP's next automatic ban starts again at the first step.
+`whitelist_ips` are never banned automatically (the event is recorded as "whitelist"). With
+`dry_run = true` nothing is banned: events only say what *would* have happened.
 
 **How a ban works:** `table inet ssmon` holds the set `banned` (each element has its own timeout)
 and a rule in `prerouting` at priority `raw` (-300), i.e. before conntrack and DNAT:
@@ -475,8 +489,8 @@ caught at start.
 | `unknown_client_action` | `ban` | unknown client name or no HELLO |
 | `quota_action` / `_time` / `_window` | `flag` / `90m` / `3h` | connected time per IP in a sliding window |
 | `camp_action` / `_time` | `flag` / `2h` | same MHz held too long |
-| `ban_durations` | `1h, 24h, 7d` | automatic ban length per offense; `permanent` = never expires |
-| `ban_memory` | `30d` | how long earlier bans count as previous offenses |
+| `ban_durations` | `1h, 24h, 7d` | automatic ban length per step of the series; `permanent` = never expires |
+| `ban_decay` | `1d` | quiet time after a ban ended that moves the IP one step back down |
 
 ### Setup
 
@@ -512,8 +526,12 @@ A gentler setup, for example: ban only fast reconnects automatically and flag th
 dry_run = false
 unknown_client_action = flag
 ban_durations = 10m, 1h, 2h, 6h, 24h, 7d
-ban_memory = 7d
+ban_decay = 1d
 ```
+
+> **Upgrading from v1.1:** `ban_memory` was replaced by `ban_decay`. An old `ban_memory` line is
+> ignored with a warning in the log, so remove it or replace it with `ban_decay`. Bans recorded
+> before the upgrade get their step derived from their length.
 
 ### Admin in the dashboard
 
@@ -521,14 +539,14 @@ With `admin_password_hash` set, a **🔒 Admin** button appears in the header. A
 - the session table has a **⛔** button next to every IP and a **BAN** tag on banned IPs,
 - the **SpyServer protection** panel shows the guard status (on/off, dry-run, firewall) and a field
   for banning any IP. Below are three full-width tabs with counters (the browser remembers the last one):
-  - **Active bans** with **Unban**. Each shows its length, its step in `ban_durations` (e.g. `step 2/6`)
-    and how long the IP's next automatic ban would be.
+  - **Active bans** with **Unban**. Each shows its length, its step in `ban_durations` (e.g. `step 2/6`,
+    manual bans as "manual, outside the series") and how long the IP's next automatic ban would be.
   - **Recent events**: the last 60 (ban, flagged, dry-run, whitelist, unban).
-  - **Ended bans**: the last 30 expired or lifted bans.
+  - **Ended bans**: the last 30 expired or lifted bans; unbanned ones are marked "series reset".
 
-A **manual ban** lasts exactly what you pick in the dialog: 1 hour, 24 hours (preselected),
-7 days, 30 days or permanent (until unbanned). It does not use `ban_durations`, but it counts as a
-previous offense for later automatic bans.
+A **manual ban** lasts exactly what you pick in the dialog: 10 minutes (works as a kick), 1 hour,
+24 hours (preselected), 7 days, 30 days or permanent (until unbanned). It is outside the
+escalation series. **Unban** lifts the ban and also resets the IP's series.
 
 The login is a session cookie (HttpOnly, SameSite=Strict, 12 h; a restart logs you out). After
 5 failed attempts from one IP within 15 min, further logins are refused for a while. Every action
@@ -558,7 +576,7 @@ journal); do not delete them while the service is running. The directory is acce
 | `sessions` | one row per session: `ip`, `start`, `last_seen` (unix time), `reports`, `open`, `cc`, `country`, `city`, `lat`, `lon`, `asn`, `org`, `client` |
 | `tunings` | frequency changes in a session: `session_id`, `ts`, `freq` (Hz, exact value from the report) |
 | `kv` | the last report (`status`) and the time of the last start |
-| `bans` | bans: `ip`, `created`, `expires` (NULL = permanent), `lifted` (unbanned or replaced), `reason`, `rule`, `auto` |
+| `bans` | bans: `ip`, `created`, `expires` (NULL = permanent), `lifted` (unbanned or replaced), `reason`, `rule`, `auto`, `level` (step of an automatic ban), `forgiven` (1 = reset by an unban) |
 | `events` | guard events: `ts`, `ip`, `rule`, `action` (ban, flag, dry-run, whitelisted, unban), `detail` |
 
 Example queries (`sudo apt install sqlite3`):
