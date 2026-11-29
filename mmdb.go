@@ -12,6 +12,8 @@ import (
 	"math"
 	"net"
 	"os"
+	"runtime"
+	"syscall"
 )
 
 var mmdbMetaMarker = []byte("\xAB\xCD\xEFMaxMind.com")
@@ -26,11 +28,52 @@ type mmdb struct {
 	dbType     string
 }
 
-func openMMDB(path string) (*mmdb, error) {
+// mapFile maps a file read-only into memory. The pages live in the kernel's
+// page cache: only the parts that lookups touch are loaded, and they can be
+// dropped again under memory pressure, unlike a copy on the Go heap (the
+// City database is over 100 MB). Falls back to reading the file if mmap is
+// not possible. The update script replaces database files by rename, so a
+// mapped old file stays intact until it is unmapped.
+func mapFile(path string) ([]byte, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if size := st.Size(); size > 0 && size == int64(int(size)) {
+		if buf, err := syscall.Mmap(int(f.Fd()), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED); err == nil {
+			return buf, true, nil
+		}
+	}
 	buf, err := os.ReadFile(path)
+	return buf, false, err
+}
+
+func openMMDB(path string) (*mmdb, error) {
+	buf, mapped, err := mapFile(path)
 	if err != nil {
 		return nil, err
 	}
+	db, err := parseMMDB(buf)
+	if err != nil {
+		if mapped {
+			syscall.Munmap(buf)
+		}
+		return nil, err
+	}
+	if mapped {
+		// Unmap once nothing refers to the database any more (after a
+		// reload replaced it and running lookups have finished).
+		runtime.SetFinalizer(db, func(d *mmdb) { syscall.Munmap(d.buf) })
+	}
+	return db, nil
+}
+
+func parseMMDB(buf []byte) (*mmdb, error) {
 	i := bytes.LastIndex(buf, mmdbMetaMarker)
 	if i < 0 {
 		return nil, errors.New("not an MMDB file (metadata marker missing)")
@@ -92,6 +135,9 @@ func (db *mmdb) readNode(node, bit uint) uint {
 
 // Lookup returns the record for ip, or nil when the address is not in the DB.
 func (db *mmdb) Lookup(ip net.IP) (rec map[string]any, err error) {
+	// The finalizer unmaps the file once db is unreachable; keep db alive
+	// until the lookup has finished reading the mapped memory.
+	defer runtime.KeepAlive(db)
 	defer func() {
 		if r := recover(); r != nil {
 			rec, err = nil, fmt.Errorf("corrupt database: %v", r)
