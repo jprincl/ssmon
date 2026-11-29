@@ -464,9 +464,17 @@ With `ban_durations = 10m, 1h, 2h, 6h, 24h, 7d` and `ban_decay = 1d`:
 **How a ban works:** `table inet ssmon` holds the set `banned` (each element has its own timeout)
 and a rule in `prerouting` at priority `raw` (-300), i.e. before conntrack and DNAT:
 `ip saddr @banned tcp dport <ban_port> drop`. Only the SpyServer port is blocked, so SSH is never
-at risk. A running stream of a banned IP stops at once, and temporary bans expire in the kernel by
-themselves. The table is independent of ufw, is rebuilt from the database at every start, and stays
-in place when ssmon stops.
+at risk. Temporary bans expire in the kernel by themselves. The table is independent of ufw, is
+rebuilt from the database at every start, and stays in place when ssmon stops.
+
+**Running connections are reset.** Dropping packets alone would stop the stream, but SpyServer
+would keep the dead connection, and with it the only client slot, until its own TCP timeout (often
+tens of minutes). It would also keep reporting the client as connected (LIVE). ssmon therefore sends
+SpyServer a TCP RST on behalf of the banned client, with the exact sequence number it saw on the
+capture interface. SpyServer drops the connection and frees the slot at once. This needs
+`firewall = nft` and the `CAP_NET_RAW` capability that ssmon already has. It can be switched off with
+`kill_connections = false`. Connections that were already running before ssmon started cannot be
+reset, because ssmon has not seen their sequence number yet.
 
 ### ssmon.conf
 
@@ -491,6 +499,7 @@ caught at start.
 | `camp_action` / `_time` | `flag` / `2h` | same MHz held too long |
 | `ban_durations` | `1h, 24h, 7d` | automatic ban length per step of the series; `permanent` = never expires |
 | `ban_decay` | `1d` | quiet time after a ban ended that moves the IP one step back down |
+| `kill_connections` | `true` | on a ban, reset the IP's running connections at SpyServer so the slot is freed at once |
 
 ### Setup
 
@@ -633,6 +642,7 @@ newer database (it ignores what it does not know).
 | `guard: firewall init failed … Operation not permitted` | `CAP_NET_ADMIN` is missing in `AmbientCapabilities` and `CapabilityBoundingSet` of `ssmon.service`. |
 | `guard: firewall init failed … nft: executable file not found` | install the `nftables` package (only the `nft` command is needed). |
 | `/etc/ssmon/ssmon.conf:12: unknown setting "…"` | typo in `ssmon.conf`; the line number is in the message. |
+| a banned client stays LIVE for many minutes | its connection was not reset. Check that `kill_connections` is not off and look for `guard: reset … connection(s)` or `reset … failed` in the log. While banning, `sudo tcpdump -ni wg0 'tcp[tcpflags] & tcp-rst != 0'` should show the RST going to SpyServer. |
 | no client names in the session table | only new connections have one. Check that client traffic passes the interface: `sudo tcpdump -i wg0 -nn -c 5 'tcp dst port 5555'`, otherwise set `spyserver_port`. |
 | service "loaded" but the web UI is down | `systemctl status ssmon` shows `activating (auto-restart)`; the cause is in `journalctl -u ssmon -n 30`. |
 
