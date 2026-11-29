@@ -13,8 +13,11 @@ package main
 //   - quota:     total connected time per IP within a sliding window,
 //                checked only while the IP is connected,
 //   - camp:      the same MHz (from directory reports) for too long.
-// Each rule can be off, flag (event only) or ban. Bans escalate per repeat
-// offense and are enforced by the Firewall (nftables).
+// Each rule can be off, flag (event only) or ban. Automatic bans escalate:
+// each one moves the IP a step up in ban_durations, and every ban_decay of
+// quiet time after a ban ended moves it a step back down. Manual bans do not
+// count, and unbanning resets the series. Bans are enforced by the Firewall
+// (nftables).
 
 import (
 	"database/sql"
@@ -327,27 +330,79 @@ func (g *Guard) trigger(ip, rule, action, detail string) {
 	case action == actFlag:
 		g.event(now, ip, rule, "flag", detail)
 	case cfg.DryRun:
-		g.event(now, ip, rule, "dry-run", detail+" → would ban for "+fmtBanDur(g.nextBanDuration(ip, now)))
+		_, d := g.nextBan(ip, now)
+		g.event(now, ip, rule, "dry-run", detail+" → would ban for "+fmtBanDur(d))
 	default:
 		if g.bannedNow(ip, now) {
 			return
 		}
-		d := g.nextBanDuration(ip, now)
-		if err := g.banLocked(ip, d, detail, rule, true); err != nil {
+		level, d := g.nextBan(ip, now)
+		if err := g.banLocked(ip, d, detail, rule, level); err != nil {
 			log.Printf("guard: ban %s failed: %v", ip, err)
 		}
 	}
 }
 
-func (g *Guard) nextBanDuration(ip string, now time.Time) time.Duration {
-	var n int
-	since := float64(now.Add(-g.cfg.BanMemory).Unix())
-	g.db.QueryRow(`SELECT count(*) FROM bans WHERE ip = ? AND created >= ?`, ip, since).Scan(&n)
-	ds := g.cfg.BanDurations
-	if n >= len(ds) {
-		n = len(ds) - 1
+// banLevel returns the current step of ip in the escalation series
+// (0 = clean): the step of its last automatic ban, minus one step for every
+// BanDecay of quiet time since that ban ended. Manual bans and forgiven
+// (unbanned) bans do not count. Called with g.mu held.
+func (g *Guard) banLevel(ip string, now time.Time) int {
+	var created, expires float64
+	var level sql.NullInt64
+	err := g.db.QueryRow(`SELECT created, coalesce(expires, 0), level FROM bans
+	  WHERE ip = ? AND auto = 1 AND forgiven = 0 ORDER BY created DESC LIMIT 1`, ip).Scan(&created, &expires, &level)
+	if err != nil {
+		return 0
 	}
-	return ds[n]
+	lvl := int(level.Int64)
+	if !level.Valid || lvl < 1 {
+		lvl = g.levelFromDuration(expires, created) // bans from before v1.2
+	}
+	if expires == 0 {
+		return lvl // permanent: never decays
+	}
+	end := time.Unix(int64(expires), 0)
+	if now.Before(end) || g.cfg.BanDecay <= 0 {
+		return lvl
+	}
+	lvl -= int(now.Sub(end) / g.cfg.BanDecay)
+	if lvl < 0 {
+		lvl = 0
+	}
+	return lvl
+}
+
+// levelFromDuration guesses the step of a ban stored without one, from its
+// length compared to ban_durations.
+func (g *Guard) levelFromDuration(expires, created float64) int {
+	ds := g.cfg.BanDurations
+	if expires == 0 {
+		for i, d := range ds {
+			if d == 0 {
+				return i + 1
+			}
+		}
+		return len(ds)
+	}
+	length := time.Duration(expires-created) * time.Second
+	for i, d := range ds {
+		if d == 0 || d >= length-time.Second {
+			return i + 1
+		}
+	}
+	return len(ds)
+}
+
+// nextBan returns the step and length of the next automatic ban of ip.
+// Called with g.mu held.
+func (g *Guard) nextBan(ip string, now time.Time) (int, time.Duration) {
+	ds := g.cfg.BanDurations
+	lvl := g.banLevel(ip, now) + 1
+	if lvl > len(ds) {
+		lvl = len(ds)
+	}
+	return lvl, ds[lvl-1]
 }
 
 func fmtBanDur(d time.Duration) string {
@@ -384,10 +439,13 @@ func (g *Guard) Ban(ip string, d time.Duration, reason string) error {
 	if reason == "" {
 		reason = "manual"
 	}
-	return g.banLocked(ip, d, reason, "manual", false)
+	return g.banLocked(ip, d, reason, "manual", 0)
 }
 
-func (g *Guard) banLocked(ip string, d time.Duration, reason, rule string, auto bool) error {
+// banLocked records and enforces a ban. level > 0 marks an automatic ban at
+// that step of the escalation series; level 0 is a manual ban, which stays
+// outside the series. Called with g.mu held.
+func (g *Guard) banLocked(ip string, d time.Duration, reason, rule string, level int) error {
 	now := time.Now()
 	var expires any
 	if d > 0 {
@@ -395,11 +453,19 @@ func (g *Guard) banLocked(ip string, d time.Duration, reason, rule string, auto 
 	}
 	// A new ban replaces an active one.
 	g.db.Exec(`UPDATE bans SET lifted = ? WHERE ip = ? AND lifted IS NULL`, float64(now.Unix()), ip)
-	if _, err := g.db.Exec(`INSERT INTO bans (ip, created, expires, reason, rule, auto) VALUES (?, ?, ?, ?, ?, ?)`,
-		ip, float64(now.Unix()), expires, reason, rule, auto); err != nil {
+	var lvl any
+	if level > 0 {
+		lvl = level
+	}
+	if _, err := g.db.Exec(`INSERT INTO bans (ip, created, expires, reason, rule, auto, level) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		ip, float64(now.Unix()), expires, reason, rule, level > 0, lvl); err != nil {
 		return err
 	}
-	g.event(now, ip, rule, "ban", reason+" ("+fmtBanDur(d)+")")
+	tag := fmtBanDur(d)
+	if level > 0 {
+		tag += fmt.Sprintf(", step %d/%d", level, len(g.cfg.BanDurations))
+	}
+	g.event(now, ip, rule, "ban", reason+" ("+tag+")")
 	if d > 0 {
 		g.banned[ip] = now.Add(d)
 	} else {
@@ -423,7 +489,9 @@ func (g *Guard) Unban(ip string) error {
 	defer g.mu.Unlock()
 	now := time.Now()
 	g.db.Exec(`UPDATE bans SET lifted = ? WHERE ip = ? AND lifted IS NULL`, float64(now.Unix()), ip)
-	g.event(now, ip, "manual", "unban", "")
+	// Unbanning also resets the escalation series of the IP.
+	g.db.Exec(`UPDATE bans SET forgiven = 1 WHERE ip = ?`, ip)
+	g.event(now, ip, "manual", "unban", "ban series reset")
 	delete(g.banned, ip)
 	delete(g.quiet, ip+"|reconnect")
 	delete(g.quiet, ip+"|client")
@@ -505,10 +573,11 @@ type BanRow struct {
 	Active  bool    `json:"active"`
 	CC      string  `json:"cc"`
 	Org     string  `json:"org"`
-	// Position in the escalation series: this was the Level-th ban of the IP
-	// within ban_memory (manual bans included). Steps = len(ban_durations).
-	Level int `json:"level"`
-	Steps int `json:"steps"`
+	// Step of an automatic ban in ban_durations (0 for manual bans);
+	// Steps = len(ban_durations). Forgiven = reset by an unban.
+	Level    int  `json:"level"`
+	Steps    int  `json:"steps"`
+	Forgiven bool `json:"forgiven"`
 	// Length of the next automatic ban of this IP (seconds, 0 = permanent);
 	// only filled in for active bans.
 	Next float64 `json:"next"`
@@ -524,21 +593,22 @@ func (g *Guard) BanLists() (active, past []BanRow) {
 	active = g.queryBans(`lifted IS NULL AND (expires IS NULL OR expires > ?)`, 500, now)
 	past = g.queryBans(`NOT (lifted IS NULL AND (expires IS NULL OR expires > ?))`, 30, now)
 	g.mu.Lock()
-	cfg := g.cfg
-	g.mu.Unlock()
-	mem := cfg.BanMemory.Seconds()
+	defer g.mu.Unlock()
 	for _, list := range [][]BanRow{active, past} {
 		for i := range list {
 			b := &list[i]
-			g.db.QueryRow(`SELECT count(*) FROM bans WHERE ip = ? AND created <= ? AND created >= ?`,
-				b.IP, b.Created, b.Created-mem).Scan(&b.Level)
-			b.Steps = len(cfg.BanDurations)
+			b.Steps = len(g.cfg.BanDurations)
+			if b.Auto && b.Level < 1 {
+				b.Level = g.levelFromDuration(b.Expires, b.Created)
+			}
+			if !b.Auto {
+				b.Level = 0
+			}
 		}
 	}
 	for i := range active {
-		g.mu.Lock()
-		active[i].Next = g.nextBanDuration(active[i].IP, time.Now()).Seconds()
-		g.mu.Unlock()
+		_, d := g.nextBan(active[i].IP, time.Now())
+		active[i].Next = d.Seconds()
 	}
 	return
 }
@@ -547,7 +617,7 @@ func (g *Guard) queryBans(where string, limit int, args ...any) []BanRow {
 	out := []BanRow{}
 	now := float64(time.Now().Unix())
 	rows, err := g.db.Query(`SELECT b.id, b.ip, b.created, coalesce(b.expires, 0), coalesce(b.lifted, 0),
-	    coalesce(b.reason, ''), coalesce(b.rule, ''), b.auto,
+	    coalesce(b.reason, ''), coalesce(b.rule, ''), b.auto, coalesce(b.level, 0), b.forgiven,
 	    coalesce((SELECT cc FROM sessions WHERE ip = b.ip AND cc IS NOT NULL ORDER BY id DESC LIMIT 1), ''),
 	    coalesce((SELECT org FROM sessions WHERE ip = b.ip AND org IS NOT NULL ORDER BY id DESC LIMIT 1), '')
 	  FROM bans b WHERE `+where+` ORDER BY b.created DESC LIMIT `+fmt.Sprint(limit), args...)
@@ -558,7 +628,7 @@ func (g *Guard) queryBans(where string, limit int, args ...any) []BanRow {
 	defer rows.Close()
 	for rows.Next() {
 		var b BanRow
-		if rows.Scan(&b.ID, &b.IP, &b.Created, &b.Expires, &b.Lifted, &b.Reason, &b.Rule, &b.Auto, &b.CC, &b.Org) == nil {
+		if rows.Scan(&b.ID, &b.IP, &b.Created, &b.Expires, &b.Lifted, &b.Reason, &b.Rule, &b.Auto, &b.Level, &b.Forgiven, &b.CC, &b.Org) == nil {
 			b.Active = b.Lifted == 0 && (b.Expires == 0 || b.Expires > now)
 			out = append(out, b)
 		}
