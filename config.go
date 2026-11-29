@@ -64,6 +64,10 @@ type Config struct {
 	BanDurations []time.Duration
 	BanDecay     time.Duration
 
+	// On a ban, reset the IP's open connections at the SpyServer side so
+	// the client slot is freed at once (needs firewall = nft).
+	KillConnections bool
+
 	// Warnings collected while parsing (deprecated settings).
 	Warnings []string
 }
@@ -79,6 +83,7 @@ func defaultConfig() *Config {
 		ReconnectAction:     actBan,
 		ReconnectWindow:     2 * time.Second,
 		ReconnectMinSession: 30 * time.Second,
+		KillConnections:     true,
 		ReconnectCount:      1,
 		ReconnectPeriod:     10 * time.Minute,
 		UnknownClientAction: actBan,
@@ -207,6 +212,8 @@ func (c *Config) set(k, v string) error {
 		if len(c.BanDurations) == 0 {
 			return fmt.Errorf("ban_durations: at least one value needed")
 		}
+	case "kill_connections":
+		c.KillConnections, err = parseBool(v)
 	case "ban_decay":
 		c.BanDecay, err = parseDur(v)
 		if err == nil && c.BanDecay <= 0 {
