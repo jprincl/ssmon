@@ -469,12 +469,19 @@ rebuilt from the database at every start, and stays in place when ssmon stops.
 
 **Running connections are reset.** Dropping packets alone would stop the stream, but SpyServer
 would keep the dead connection, and with it the only client slot, until its own TCP timeout (often
-tens of minutes). It would also keep reporting the client as connected (LIVE). ssmon therefore sends
-SpyServer a TCP RST on behalf of the banned client, with the exact sequence number it saw on the
-capture interface. SpyServer drops the connection and frees the slot at once. This needs
-`firewall = nft` and the `CAP_NET_RAW` capability that ssmon already has. It can be switched off with
-`kill_connections = false`. Connections that were already running before ssmon started cannot be
-reset, because ssmon has not seen their sequence number yet.
+tens of minutes). It would also keep reporting the client as connected (LIVE). The table therefore
+has a second rule:
+```
+chain forward {
+    type filter hook forward priority filter - 10; policy accept;
+    ip daddr @banned tcp sport <spyserver_port> reject with tcp reset
+}
+```
+Every packet SpyServer sends to a banned IP is answered by the kernel with a TCP RST back to
+SpyServer. The kernel takes the sequence number from that packet, so it is always exactly the one
+SpyServer expects, and SpyServer drops the connection and frees the slot at once. It works for every
+connection of the banned IP, including ones that started before ssmon. It can be switched off with
+`kill_connections = false`.
 
 ### ssmon.conf
 
@@ -642,7 +649,7 @@ newer database (it ignores what it does not know).
 | `guard: firewall init failed … Operation not permitted` | `CAP_NET_ADMIN` is missing in `AmbientCapabilities` and `CapabilityBoundingSet` of `ssmon.service`. |
 | `guard: firewall init failed … nft: executable file not found` | install the `nftables` package (only the `nft` command is needed). |
 | `/etc/ssmon/ssmon.conf:12: unknown setting "…"` | typo in `ssmon.conf`; the line number is in the message. |
-| a banned client stays LIVE for many minutes | its connection was not reset. Check that `kill_connections` is not off and look for `guard: reset … connection(s)` or `reset … failed` in the log. While banning, `sudo tcpdump -ni wg0 'tcp[tcpflags] & tcp-rst != 0'` should show the RST going to SpyServer. |
+| a banned client stays LIVE for many minutes | its connection was not reset. Check that `kill_connections` is not off: `sudo nft list chain inet ssmon forward` must show the `reject with tcp reset` rule. While banning, `sudo tcpdump -ni wg0 'tcp[tcpflags] & tcp-rst != 0'` should show the RST going to SpyServer. |
 | no client names in the session table | only new connections have one. Check that client traffic passes the interface: `sudo tcpdump -i wg0 -nn -c 5 'tcp dst port 5555'`, otherwise set `spyserver_port`. |
 | service "loaded" but the web UI is down | `systemctl status ssmon` shows `activating (auto-restart)`; the cause is in `journalctl -u ssmon -n 30`. |
 
