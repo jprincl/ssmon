@@ -64,8 +64,8 @@ type Config struct {
 	BanDurations []time.Duration
 	BanDecay     time.Duration
 
-	// On a ban, reset the IP's open connections at the SpyServer side so
-	// the client slot is freed at once (needs firewall = nft).
+	// Reset SpyServer's side of banned connections (nft reject rule), so
+	// the client slot is freed at once instead of after its TCP timeout.
 	KillConnections bool
 
 	// Warnings collected while parsing (deprecated settings).
