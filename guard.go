@@ -46,13 +46,6 @@ type gconn struct {
 	ip          string
 	start, last time.Time
 	helloDone   bool
-	// Addresses as seen on the capture interface (after DNAT) and the next
-	// sequence number the server expects from the client, for resetting
-	// the connection when the IP gets banned.
-	src, dst     [4]byte
-	sport, dport uint16
-	nextSeq      uint32
-	seqKnown     bool
 }
 
 type span struct{ start, end time.Time }
@@ -102,7 +95,8 @@ func (g *Guard) Reload(cfg *Config) {
 	old := g.cfg
 	g.cfg = cfg
 	g.mu.Unlock()
-	if old.Firewall != cfg.Firewall || old.BanPort != cfg.BanPort || !g.fwReady {
+	if old.Firewall != cfg.Firewall || old.BanPort != cfg.BanPort ||
+		old.KillConnections != cfg.KillConnections || !g.fwReady {
 		g.setupFirewall()
 	}
 	log.Printf("guard: configuration reloaded (enabled=%v dry_run=%v firewall=%s)", cfg.GuardEnabled, cfg.DryRun, cfg.Firewall)
@@ -124,7 +118,7 @@ func (g *Guard) setupFirewall() {
 	if !cfg.GuardEnabled && cfg.AdminPasswordHash == "" {
 		return
 	}
-	fw := newFirewall(cfg.Firewall, cfg.BanPort)
+	fw := newFirewall(cfg.Firewall, cfg.BanPort, cfg.SpyPort, cfg.KillConnections)
 	active := map[string]time.Duration{}
 	now := time.Now()
 	for _, b := range g.activeBans(now) {
@@ -137,7 +131,8 @@ func (g *Guard) setupFirewall() {
 	if err := fw.Init(active); err != nil {
 		log.Printf("guard: firewall init failed, bans will not be enforced: %v", err)
 	} else {
-		log.Printf("guard: firewall %s ready (ban port %d), %d active bans restored", cfg.Firewall, cfg.BanPort, len(active))
+		log.Printf("guard: firewall %s ready (ban port %d, reset connections %v), %d active bans restored",
+			cfg.Firewall, cfg.BanPort, cfg.KillConnections, len(active))
 	}
 	g.mu.Lock()
 	g.fw, g.fwReady = fw, true
@@ -181,14 +176,6 @@ func (g *Guard) Packet(ts time.Time, s tcpSegment) {
 		g.conns[key] = c
 	default:
 		c.last = ts
-	}
-	c.src, c.dst, c.sport, c.dport = s.src, s.dst, s.sport, s.dport
-	next := s.seq + uint32(len(s.payload))
-	if s.flags&(tcpSYN|tcpFIN) != 0 {
-		next++
-	}
-	if !c.seqKnown || int32(next-c.nextSeq) > 0 {
-		c.nextSeq, c.seqKnown = next, true
 	}
 
 	if len(s.payload) > 0 && !c.helloDone {
@@ -486,48 +473,17 @@ func (g *Guard) banLocked(ip string, d time.Duration, reason, rule string, level
 	} else {
 		g.banned[ip] = time.Time{}
 	}
-	// The firewall cuts the open connections; stop tracking them.
-	var open []*gconn
+	// The firewall cuts the open connections (and resets SpyServer's side,
+	// see firewall.go); stop tracking them.
 	for k, c := range g.conns {
 		if c.ip == ip {
-			open = append(open, c)
 			g.closeConn(k, c, now)
 		}
 	}
 	if g.fw == nil {
 		return fmt.Errorf("firewall not configured")
 	}
-	if err := g.fw.Ban(ip, d); err != nil {
-		return err
-	}
-	// Dropping the client's packets is not enough: SpyServer would keep the
-	// dead connection (and its client slot) until its TCP timeout. Reset it.
-	if g.cfg.KillConnections && g.cfg.Firewall == "nft" {
-		g.resetConns(ip, open)
-	}
-	return nil
-}
-
-// resetConns sends the server a RST for each open connection of ip.
-func (g *Guard) resetConns(ip string, conns []*gconn) {
-	n := 0
-	for _, c := range conns {
-		if !c.seqKnown {
-			continue
-		}
-		var err error
-		for i := 0; i < 2 && err == nil; i++ { // a duplicate does no harm
-			err = sendTCPReset(c.src, c.dst, c.sport, c.dport, c.nextSeq)
-		}
-		if err != nil {
-			log.Printf("guard: reset of %s:%d failed: %v", ip, c.sport, err)
-			continue
-		}
-		n++
-	}
-	if n > 0 {
-		log.Printf("guard: reset %d connection(s) of %s", n, ip)
-	}
+	return g.fw.Ban(ip, d)
 }
 
 // Unban lifts all active bans of ip.
