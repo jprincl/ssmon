@@ -461,11 +461,17 @@ z databáze a po zastavení ssmonu zůstává aktivní.
 
 **Běžící spojení se ukončí.** Samotné zahazování paketů by stream zastavilo, ale SpyServer by mrtvé
 spojení a s ním i jediný klientský slot držel až do vlastního TCP timeoutu, často desítky minut.
-Klienta by po celou dobu dál hlásil jako připojeného (LIVE). ssmon proto pošle SpyServeru jménem
-zabanovaného klienta TCP RST s přesným číslem sekvence, které viděl na sledovaném rozhraní. SpyServer
-spojení okamžitě ukončí a slot uvolní. Funguje to jen s `firewall = nft` a s oprávněním `CAP_NET_RAW`,
-které ssmon už má. Vypnout se to dá nastavením `kill_connections = false`. Spojení, která běžela už
-před startem ssmonu, ukončit nejde, protože ssmon ještě nezná jejich číslo sekvence.
+Klienta by po celou dobu dál hlásil jako připojeného (LIVE). Tabulka proto obsahuje druhé pravidlo:
+```
+chain forward {
+    type filter hook forward priority filter - 10; policy accept;
+    ip daddr @banned tcp sport <spyserver_port> reject with tcp reset
+}
+```
+Na každý paket, který SpyServer pošle zabanované IP, odpoví jádro VPS paketem TCP RST zpět
+SpyServeru. Číslo sekvence si jádro vezme přímo z toho paketu, takže je vždy přesně to, které SpyServer
+čeká. SpyServer spojení okamžitě ukončí a slot uvolní. Funguje to pro všechna spojení zabanované IP,
+i pro ta starší než start ssmonu. Vypnout se to dá nastavením `kill_connections = false`.
 
 ### ssmon.conf
 
@@ -635,7 +641,7 @@ automaticky. Nové verze se starou databází počítají a starší verze pobě
 | `guard: firewall init failed … Operation not permitted` | v `ssmon.service` chybí `CAP_NET_ADMIN` v `AmbientCapabilities` a `CapabilityBoundingSet`. |
 | `guard: firewall init failed … nft: executable file not found` | nainstaluj balík `nftables` (stačí příkaz `nft`). |
 | `/etc/ssmon/ssmon.conf:12: unknown setting "…"` | překlep v `ssmon.conf`; číslo řádku je ve zprávě. |
-| zabanovaný klient zůstává dlouho LIVE | jeho spojení se neukončilo. Ověř, že není vypnuté `kill_connections`, a hledej v logu `guard: reset … connection(s)` nebo `reset … failed`. Během banu by `sudo tcpdump -ni wg0 'tcp[tcpflags] & tcp-rst != 0'` měl ukázat RST směrem ke SpyServeru. |
+| zabanovaný klient zůstává dlouho LIVE | jeho spojení se neukončilo. Ověř, že není vypnuté `kill_connections`: `sudo nft list chain inet ssmon forward` musí ukázat pravidlo `reject with tcp reset`. Během banu by `sudo tcpdump -ni wg0 'tcp[tcpflags] & tcp-rst != 0'` měl ukázat RST směrem ke SpyServeru. |
 | v tabulce relací nejsou jména klientů | mají je jen nová připojení. Ověř, že provoz klientů jde přes rozhraní: `sudo tcpdump -i wg0 -nn -c 5 'tcp dst port 5555'`, jinak nastav `spyserver_port`. |
 | služba „loaded“, ale web neběží | `systemctl status ssmon` ukáže `activating (auto-restart)`, příčinu najdeš v `journalctl -u ssmon -n 30`. |
 
