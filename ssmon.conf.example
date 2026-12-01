@@ -58,7 +58,8 @@ camp_time = 2h
 ban_durations = 1h, 24h, 7d
 ban_decay = 1d
 
-# On a ban, also reset the IP's running connections at SpyServer (TCP RST on
-# the client's behalf), so the only client slot is freed at once instead of
-# after SpyServer's TCP timeout. Needs firewall = nft.
+# On a ban, also reset the IP's running connections at SpyServer (nftables
+# "reject with tcp reset" for SpyServer's packets to banned IPs), so the only
+# client slot is freed at once instead of after SpyServer's TCP timeout.
+# Needs firewall = nft.
 kill_connections = true
